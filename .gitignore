@@ -1,0 +1,11 @@
+# Rust build artifacts
+/target
+
+# Session-local records (review evidence, scratch) — never published
+/.local/
+
+# Local credential configuration (never commit)
+.env.op
+.envrc
+.env
+.env.*
