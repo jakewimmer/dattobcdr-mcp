@@ -1,0 +1,245 @@
+name: Release
+
+# Publishes stable vX.Y.Z releases from tags on gated commits, or runs a
+# read-only build validation on demand. The gate binds the tag to an
+# immutable commit, requires the tag to match the Cargo package version,
+# requires the commit to be reachable from main, and requires a completed
+# successful push-to-main CI run for that exact commit before any build or
+# publication happens.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Read-only build validation; publishes nothing"
+        type: choice
+        required: true
+        default: build
+        options:
+          - build
+
+concurrency:
+  # One release pipeline per tag; a new run never cancels an in-flight one.
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gate:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      sha: ${{ steps.gate.outputs.sha }}
+      tag: ${{ steps.gate.outputs.tag }}
+    steps:
+      - name: Check out the tagged commit with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Validate tag, commit binding, and required CI
+        id: gate
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/release/gate.py \
+            --repository "$GITHUB_REPOSITORY" \
+            --tag "$GITHUB_REF_NAME"
+
+  build:
+    needs: gate
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.gate.result == 'success') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-gnu
+            runs-on: ubuntu-24.04-arm
+          - target: x86_64-unknown-linux-gnu
+            runs-on: ubuntu-24.04
+          - target: aarch64-apple-darwin
+            runs-on: macos-15
+          - target: x86_64-apple-darwin
+            runs-on: macos-15-intel
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 60
+    steps:
+      - name: Check out the gated commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.sha || github.sha }}
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          target: ${{ matrix.target }}
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build release binary
+        env:
+          RELEASE_TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --package dattobcdr-mcp --bin dattobcdr-mcp --target "$RELEASE_TARGET"
+      - name: Smoke test --version without Datto credentials
+        env:
+          RELEASE_TARGET: ${{ matrix.target }}
+        run: |
+          env -u DATTO_BCDR_API_USERNAME -u DATTO_BCDR_API_PASSWORD \
+            "target/$RELEASE_TARGET/release/dattobcdr-mcp" --version
+      - name: Smoke test --help without Datto credentials
+        env:
+          RELEASE_TARGET: ${{ matrix.target }}
+        run: |
+          env -u DATTO_BCDR_API_USERNAME -u DATTO_BCDR_API_PASSWORD \
+            "target/$RELEASE_TARGET/release/dattobcdr-mcp" --help > /dev/null
+      - name: Package archive
+        env:
+          RELEASE_TARGET: ${{ matrix.target }}
+        run: |
+          python3 scripts/release/package_archive.py \
+            --binary "target/$RELEASE_TARGET/release/dattobcdr-mcp" \
+            --target "$RELEASE_TARGET" \
+            --output "dist/dattobcdr-mcp-$RELEASE_TARGET.tar.gz"
+      - name: Stage archive artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-archive-${{ matrix.target }}
+          path: dist/dattobcdr-mcp-${{ matrix.target }}.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+
+  manifest:
+    needs: [gate, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the gated commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.sha || github.sha }}
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Download staged archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-archive-*
+          path: staging
+          merge-multiple: true
+      - name: Build SHA256SUMS
+        run: python3 scripts/release/build_manifest.py --artifacts staging --output staging/SHA256SUMS
+      - name: Stage manifest artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-manifest
+          path: staging/SHA256SUMS
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    needs: [gate, build, manifest]
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.gate.result == 'success' && needs.build.result == 'success' && needs.manifest.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the gated commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Download staged archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-archive-*
+          path: staging
+          merge-multiple: true
+      - name: Download staged manifest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-manifest
+          path: staging
+      - name: Publish the release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_SHA: ${{ needs.gate.outputs.sha }}
+        run: |
+          python3 scripts/release/publish.py \
+            --repository "$GITHUB_REPOSITORY" \
+            --tag "$GITHUB_REF_NAME" \
+            --sha "$RELEASE_SHA" \
+            --staging staging
+
+  verify:
+    needs: [gate, publish]
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.gate.result == 'success' && needs.publish.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the gated commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Verify the published release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_SHA: ${{ needs.gate.outputs.sha }}
+        run: |
+          python3 scripts/release/verify.py \
+            --repository "$GITHUB_REPOSITORY" \
+            --tag "$GITHUB_REF_NAME" \
+            --sha "$RELEASE_SHA"
+
+  notify-tap:
+    needs: [gate, verify]
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.gate.result == 'success' && needs.verify.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Mint a short-lived tap installation token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ vars.HOMEBREW_APP_ID }}
+          private-key: ${{ secrets.HOMEBREW_APP_PRIVATE_KEY }}
+          owner: jakewimmer
+          repositories: homebrew-tools
+          permission-contents: write
+      - name: Check out the gated commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Notify the tap
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          python3 scripts/release/notify_tap.py \
+            --tap-repository jakewimmer/homebrew-tools \
+            --event-type homebrew-tools-release \
+            --source-repository "$GITHUB_REPOSITORY" \
+            --tag "$GITHUB_REF_NAME"

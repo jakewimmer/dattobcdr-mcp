@@ -21,7 +21,23 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Install nextest
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-nextest@0.9.154
       - name: Tests
-        run: cargo test --all-targets --locked
+        run: cargo nextest run --all-targets --locked
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install actionlint
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: actionlint@1.7.12
+      - name: Release contract tests
+        run: python3 -m unittest discover -s tests/release
+      - name: Validate workflows
+        run: actionlint .github/workflows/ci.yml .github/workflows/dependabot-approve.yml .github/workflows/release.yml
       - name: Release build
         run: cargo build --release --locked

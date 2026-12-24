@@ -10,21 +10,31 @@ Dependencies in `Cargo.toml` are exact-pinned and tracked in `Cargo.lock`. Pass 
 
 ## Running checks locally
 
-CI (`.github/workflows/ci.yml`) runs on pull requests and pushes to `main` with read-only permissions, commit-pinned actions, and no access to any Datto endpoint. Run the same sequence before opening a pull request:
+CI (`.github/workflows/ci.yml`) runs on pull requests and pushes to `main` with read-only permissions, commit-pinned actions, and no access to any Datto endpoint. CI pins `cargo-nextest` at `0.9.154`; install it locally with `cargo install cargo-nextest --locked --version 0.9.154` (or via `https://get.nexte.st`) for CI parity.
+
+Run the same sequence before opening a pull request:
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
-cargo test --all-targets --locked
+cargo nextest run --all-targets --locked
+python3 -m unittest discover -s tests/release
+actionlint .github/workflows/ci.yml .github/workflows/dependabot-approve.yml .github/workflows/release.yml
 cargo build --release --locked
 ```
 
-Tests use synthetic fixtures and loopback-only HTTP servers, with no Datto credentials configured. CI fetches dependencies and actions over the network but never contacts Datto. The suite covers four layers:
+Tests use synthetic fixtures and loopback-only HTTP servers, with no Datto credentials configured. CI fetches dependencies and actions over the network but never contacts Datto. The Rust suite covers four layers:
 
 - **Unit tests** inside `src/` for config parsing, identifier validation, pagination/interval bounds, response normalization, and image signature checks.
 - **HTTP integration tests** (`tests/client_wiremock.rs`) against loopback Wiremock servers.
 - **In-process MCP tests** (`tests/mcp_integration.rs`) exercising tool registration, annotations, structured output, and error routing.
 - **Subprocess stdio tests** (`tests/stdio_subprocess.rs`) running the compiled binary with isolated environments.
+
+`tests/release` adds a Python unittest suite validating the release-pipeline scripts and contracts, and `actionlint` validates the GitHub Actions workflow files.
+
+## Release process
+
+To cut a release, push a `vX.Y.Z` tag pointing to a `main` commit whose `Cargo.toml` version matches `X.Y.Z` and whose push-to-main CI run has already passed. `.github/workflows/release.yml` gates the commit, builds and packages the four target archives with `SHA256SUMS`, publishes and verifies the GitHub release, and notifies the `jakewimmer/tools` Homebrew tap. Never move an existing release tag or replace published release assets; publish a new patch version instead.
 
 ## Design guardrails
 

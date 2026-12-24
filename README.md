@@ -6,7 +6,17 @@ This server is an evidence-inspection tool. It returns the structured data that 
 
 ## Requirements and installation
 
-`dattobcdr-mcp` is not published to crates.io. Build it locally from source with Rust (edition 2024). The repository pins Rust `1.100.1` via `rust-toolchain.toml`, which `rustup` picks up automatically.
+### Install (Homebrew)
+
+From `v0.1.0` onward, prebuilt binaries for macOS (`arm64` and `x86_64`) and Linux (`arm64` and `x86_64`) are distributed as a binary formula through the `jakewimmer/tools` Homebrew tap using this project's release archives:
+
+```bash
+brew install jakewimmer/tools/dattobcdr-mcp
+```
+
+### Build from source
+
+`dattobcdr-mcp` is not published to crates.io. You can build it locally from source with Rust (edition 2024). The repository pins Rust `1.100.1` via `rust-toolchain.toml`, which `rustup` picks up automatically.
 
 ```bash
 git clone https://github.com/jakewimmer/dattobcdr-mcp.git
@@ -194,16 +204,26 @@ These limits are compiled in rather than configurable so callers get predictable
 
 Tests use synthetic fixtures and loopback-only HTTP servers, with no Datto credentials configured. CI fetches dependencies and actions over the network but never contacts Datto. The suite includes automated unit logic, Wiremock HTTP integration, in-process MCP integration, and stdio subprocess execution with environment isolation.
 
+CI runs tests with `cargo-nextest` pinned at `0.9.154`. To match CI locally, install it with `cargo install cargo-nextest --locked --version 0.9.154` (or use the installer at `https://get.nexte.st`).
+
 Run the same checks that GitHub Actions runs on pull requests and pushes to `main`:
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
-cargo test --all-targets --locked
+cargo nextest run --all-targets --locked
+python3 -m unittest discover -s tests/release
+actionlint .github/workflows/ci.yml .github/workflows/dependabot-approve.yml .github/workflows/release.yml
 cargo build --release --locked
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
+
+## Releases
+
+Pushing a `vX.Y.Z` tag that matches the `Cargo.toml` package version triggers `.github/workflows/release.yml`. A gate checks that the tag binds to a commit reachable from `main` with a completed successful push-to-main CI run, then builds native binaries for four targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, and `x86_64-apple-darwin`), packages deterministic `.tar.gz` archives and `SHA256SUMS`, publishes and independently verifies the release bytes, and notifies the `jakewimmer/tools` Homebrew tap. A read-only `workflow_dispatch` build mode is available for pre-publication validation without writing a release.
+
+Dependabot checks Cargo dependencies and GitHub Actions weekly (Monday `06:00 UTC`, 7-day cooldown on version updates; security updates are never delayed). Verified Dependabot minor and patch pull requests are auto-approved without merging, while major updates require manual review.
 
 ## License
 

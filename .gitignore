@@ -9,3 +9,7 @@
 .envrc
 .env
 .env.*
+
+# Python cache artifacts
+__pycache__/
+*.pyc
