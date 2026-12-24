@@ -472,6 +472,19 @@ def _read_zip_member_bounded(data: bytes, info: zipfile.ZipInfo) -> bytes:
             f"zip member {info.filename!r} has an invalid local header"
         )
     name_length = int.from_bytes(header[26:28], "little")
+    local_name_bytes = data[header_offset + 30 : header_offset + 30 + name_length]
+    try:
+        local_name = local_name_bytes.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ReleaseContractError(
+            f"local ZIP filename {local_name_bytes!r} is not valid UTF-8; "
+            f"central-directory filename is {info.orig_filename!r}"
+        ) from error
+    if local_name_bytes != info.orig_filename.encode("utf-8"):
+        raise ReleaseContractError(
+            f"local ZIP filename {local_name!r} does not match central-directory "
+            f"filename {info.orig_filename!r}"
+        )
     extra_length = int.from_bytes(header[28:30], "little")
     data_offset = header_offset + 30 + name_length + extra_length
     data_end = data_offset + info.compress_size

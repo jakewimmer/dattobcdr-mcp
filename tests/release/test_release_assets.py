@@ -267,6 +267,17 @@ def patch_central_crc(archive: bytes, crc: int) -> bytes:
     return bytes(corrupted)
 
 
+def patch_local_filename(archive: bytes, name: str | bytes) -> bytes:
+    """Replace only the first member's local-header filename bytes."""
+    local_name_length = int.from_bytes(archive[26:28], "little")
+    encoded_name = name.encode("utf-8") if isinstance(name, str) else name
+    if len(encoded_name) != local_name_length:
+        raise ValueError("replacement local filename must keep the original byte length")
+    patched = bytearray(archive)
+    patched[30 : 30 + local_name_length] = encoded_name
+    return bytes(patched)
+
+
 def patch_central_compressed_size(archive: bytes, size: int) -> bytes:
     """Rewrite the central-directory compressed size of the first member."""
     central = archive.find(b"PK\x01\x02")
@@ -351,6 +362,30 @@ class ZipArchiveValidationTests(unittest.TestCase):
 
     def test_producer_archive_is_valid(self):
         self.assertEqual(validate_zip_archive(build_zip_archive_bytes(self.PAYLOAD)), [])
+
+    def test_local_filename_mismatch_is_rejected_with_both_names(self):
+        archive = patch_local_filename(
+            build_zip_archive_bytes(self.PAYLOAD), "dattobcdr-mcp.exf"
+        )
+        problems = validate_zip_archive(archive)
+        self.assertTrue(
+            any("dattobcdr-mcp.exf" in problem and "dattobcdr-mcp.exe" in problem
+                for problem in problems),
+            problems,
+        )
+
+    def test_undecodable_local_filename_is_rejected(self):
+        archive = patch_local_filename(
+            build_zip_archive_bytes(self.PAYLOAD), bytes([0xFF]) * len(WINDOWS_BINARY_NAME)
+        )
+        problems = validate_zip_archive(archive)
+        self.assertTrue(
+            any(
+                "not valid UTF-8" in problem and WINDOWS_BINARY_NAME in problem
+                for problem in problems
+            ),
+            problems,
+        )
 
     def test_windows_dos_only_attributes_are_accepted(self):
         archive = zip_bytes([(exe_info(external_attr=0x20), self.PAYLOAD)])
