@@ -197,7 +197,8 @@ class CiWorkflowContractTests(unittest.TestCase):
 
     def test_ci_runs_release_contracts_and_actionlint(self):
         self.assertIn("python3 -m unittest discover -s tests/release", self.text)
-        self.assertIn("tool: actionlint@1.7.12", self.text)
+        self.assertIn('ACTIONLINT_VERSION: "1.7.12"', self.text)
+        self.assertIn("sha256sum -c -", self.text)
         self.assertIn("actionlint .github/workflows/ci.yml", self.text)
 
 
