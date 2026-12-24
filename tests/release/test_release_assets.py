@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import tarfile
 import unittest
+import zlib
 import zipfile
 
 import _support  # noqa: F401
@@ -258,6 +259,22 @@ def patch_central_uncompressed_size(archive: bytes, size: int) -> bytes:
     return bytes(corrupted)
 
 
+def patch_central_crc(archive: bytes, crc: int) -> bytes:
+    """Rewrite the central-directory CRC of the first member."""
+    central = archive.find(b"PK\x01\x02")
+    corrupted = bytearray(archive)
+    corrupted[central + 16 : central + 20] = crc.to_bytes(4, "little")
+    return bytes(corrupted)
+
+
+def patch_central_compressed_size(archive: bytes, size: int) -> bytes:
+    """Rewrite the central-directory compressed size of the first member."""
+    central = archive.find(b"PK\x01\x02")
+    corrupted = bytearray(archive)
+    corrupted[central + 20 : central + 24] = size.to_bytes(4, "little")
+    return bytes(corrupted)
+
+
 def patch_central_encrypted_flag(archive: bytes) -> bytes:
     """Set the encryption bit in the central-directory flags of the first member."""
     central = archive.find(b"PK\x01\x02")
@@ -342,6 +359,10 @@ class ZipArchiveValidationTests(unittest.TestCase):
     def test_unix_style_regular_file_attributes_are_accepted(self):
         archive = zip_bytes([(exe_info(create_system=3), self.PAYLOAD)])
         self.assertEqual(validate_zip_archive(archive), [])
+
+    def test_dos_directory_attribute_on_root_executable_is_rejected(self):
+        archive = zip_bytes([(exe_info(external_attr=0x10), self.PAYLOAD)])
+        self.assert_rejected(archive, "regular file")
 
     def test_stored_compression_is_accepted(self):
         archive = zip_bytes(
@@ -428,11 +449,31 @@ class ZipArchiveValidationTests(unittest.TestCase):
 
     def test_corrupt_member_data_is_rejected(self):
         archive = corrupt_first_member_data(build_zip_archive_bytes(self.PAYLOAD))
-        self.assert_rejected(archive, "unreadable archive")
+        self.assert_rejected(archive, "CRC mismatch")
 
     def test_central_crc_mismatch_is_rejected(self):
         archive = corrupt_central_crc(build_zip_archive_bytes(self.PAYLOAD))
-        self.assert_rejected(archive, "unreadable archive")
+        self.assert_rejected(archive, "CRC mismatch")
+
+    def test_understated_size_with_matching_prefix_crc_is_rejected(self):
+        archive = build_zip_archive_bytes(self.PAYLOAD)
+        prefix_size = len(self.PAYLOAD) - 1
+        archive = patch_central_uncompressed_size(archive, prefix_size)
+        archive = patch_central_crc(archive, zlib.crc32(self.PAYLOAD[:prefix_size]))
+        self.assert_rejected(archive, "size mismatch")
+
+    def test_overstated_size_under_the_bound_is_rejected(self):
+        archive = patch_central_uncompressed_size(
+            build_zip_archive_bytes(self.PAYLOAD), len(self.PAYLOAD) + 1
+        )
+        self.assert_rejected(archive, "size mismatch")
+
+    def test_compressed_span_missing_terminal_block_is_rejected(self):
+        archive = build_zip_archive_bytes(self.PAYLOAD)
+        with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
+            info = bundle.getinfo(WINDOWS_BINARY_NAME)
+        archive = patch_central_compressed_size(archive, info.compress_size - 1)
+        self.assert_rejected(archive, "terminal block")
 
     def test_declared_size_over_the_bound_is_rejected(self):
         # The declared size lives in the central directory; patch it to lie
@@ -449,7 +490,7 @@ class ZipArchiveValidationTests(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
             info = bundle.getinfo(WINDOWS_BINARY_NAME)
             with self.assertRaises(ReleaseContractError):
-                release_core._read_zip_member_bounded(bundle, info)
+                release_core._read_zip_member_bounded(archive, info)
 
     def test_inspect_reports_members(self):
         members = inspect_zip_archive(build_zip_archive_bytes(self.PAYLOAD))

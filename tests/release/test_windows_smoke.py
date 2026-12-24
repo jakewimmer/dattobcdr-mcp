@@ -9,10 +9,12 @@ nonzero exit, or a hanging EOF all fail the harness.
 
 from __future__ import annotations
 
+import gc
 import io
 import os
 import sys
 import tempfile
+import warnings
 import textwrap
 import unittest
 import zipfile
@@ -44,6 +46,7 @@ STUB_TEMPLATE = textwrap.dedent(
     VERSION = {version!r}
     TOOLS = {tools!r}
     PROTOCOL_NOISE = {protocol_noise!r}
+    TRAILING_NOISE = {trailing_noise!r}
     EXIT_CODE = {exit_code!r}
     HANG_ON_EOF = {hang_on_eof!r}
 
@@ -73,6 +76,9 @@ STUB_TEMPLATE = textwrap.dedent(
         elif frame.get("method") == "tools/list":
             emit({{"jsonrpc": "2.0", "id": frame["id"],
                    "result": {{"tools": [{{"name": name}} for name in TOOLS]}}}})
+    if TRAILING_NOISE:
+        sys.stdout.write(TRAILING_NOISE + "\\n")
+        sys.stdout.flush()
     if HANG_ON_EOF:
         time.sleep(120)
     sys.exit(EXIT_CODE)
@@ -86,6 +92,7 @@ def stub_script(
     protocol_noise: str = "",
     exit_code: int = 0,
     hang_on_eof: bool = False,
+    trailing_noise: str = "",
 ) -> bytes:
     """Render the synthetic server stub used in place of a real Windows exe."""
     return STUB_TEMPLATE.format(
@@ -94,6 +101,7 @@ def stub_script(
         protocol_noise=protocol_noise,
         exit_code=exit_code,
         hang_on_eof=hang_on_eof,
+        trailing_noise=trailing_noise,
     ).encode("utf-8")
 
 
@@ -152,6 +160,29 @@ class WindowsSmokeHarnessTests(unittest.TestCase):
         self.assertEqual(self.run_smoke("--tag", "v0.1.1"), 1)
 
     @unittest.skipUnless(RUNNING_ON_POSIX, "stub fixtures need POSIX exec bits")
+    def test_non_json_stdout_after_tools_list_fails(self):
+        self.write_staging(self.stub_zip(trailing_noise="not json after tools/list"))
+        self.assertEqual(self.run_smoke("--tag", "v0.1.1"), 1)
+
+    @unittest.skipUnless(RUNNING_ON_POSIX, "stub fixtures need POSIX exec bits")
+    def test_valid_json_rpc_after_tools_list_is_tolerated(self):
+        trailing_frame = '{"jsonrpc": "2.0", "method": "notifications/done"}'
+        self.write_staging(self.stub_zip(trailing_noise=trailing_frame))
+        self.assertEqual(self.run_smoke("--tag", "v0.1.1"), 0)
+
+    @unittest.skipUnless(RUNNING_ON_POSIX, "stub fixtures need POSIX exec bits")
+    def test_early_failure_closes_pipes_without_resource_warnings(self):
+        self.write_staging(self.stub_zip(tools=windows_smoke.EXPECTED_TOOL_NAMES[:-1]))
+        with warnings.catch_warnings(record=True) as captured:
+            warnings.simplefilter("always", ResourceWarning)
+            self.assertEqual(self.run_smoke("--tag", "v0.1.1"), 1)
+            gc.collect()
+        self.assertFalse(
+            [warning for warning in captured if issubclass(warning.category, ResourceWarning)],
+            captured,
+        )
+
+    @unittest.skipUnless(RUNNING_ON_POSIX, "stub fixtures need POSIX exec bits")
     def test_hanging_eof_fails_within_the_bound(self):
         self.write_staging(self.stub_zip(hang_on_eof=True))
         with mock.patch.object(windows_smoke, "EOF_TIMEOUT_SECONDS", 2):
@@ -165,6 +196,25 @@ class WindowsSmokeHarnessTests(unittest.TestCase):
     def test_extra_staging_file_is_rejected(self):
         self.write_staging(self.stub_zip())
         (self.staging / "stray.tar.gz").write_bytes(b"x")
+        self.assertEqual(self.run_smoke("--tag", "v0.1.1"), 1)
+
+    def test_hidden_staging_file_is_rejected(self):
+        self.write_staging(self.stub_zip())
+        (self.staging / ".stale").write_bytes(b"x")
+        self.assertEqual(self.run_smoke("--tag", "v0.1.1"), 1)
+
+    def test_staging_subdirectory_is_rejected(self):
+        self.write_staging(self.stub_zip())
+        (self.staging / "unexpected").mkdir()
+        self.assertEqual(self.run_smoke("--tag", "v0.1.1"), 1)
+
+    @unittest.skipUnless(RUNNING_ON_POSIX, "symlink fixtures require POSIX")
+    def test_staging_symlink_is_rejected(self):
+        self.write_staging(self.stub_zip())
+        target = self.staging.parent / "archive-target.zip"
+        target.write_bytes((self.staging / WINDOWS_ARCHIVE_NAME).read_bytes())
+        (self.staging / WINDOWS_ARCHIVE_NAME).unlink()
+        (self.staging / WINDOWS_ARCHIVE_NAME).symlink_to(target)
         self.assertEqual(self.run_smoke("--tag", "v0.1.1"), 1)
 
     def test_checksum_mismatch_is_rejected(self):

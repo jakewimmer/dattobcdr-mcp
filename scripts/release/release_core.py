@@ -16,6 +16,7 @@ import hashlib
 import io
 import re
 import tarfile
+import zlib
 import zipfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -417,7 +418,7 @@ class ZipMember:
 
 
 def _zip_member_kind(info: zipfile.ZipInfo) -> str:
-    if info.is_dir():
+    if info.is_dir() or info.external_attr & 0x10:
         return "dir"
     file_type = (info.external_attr >> 16) & _ZIP_FILE_TYPE_MASK
     if file_type == _ZIP_SYMLINK_FILE_TYPE:
@@ -449,23 +450,61 @@ def inspect_zip_archive(data: bytes) -> list[ZipMember]:
         raise ReleaseContractError(f"unreadable archive: {error}") from error
 
 
-def _read_zip_member_bounded(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
-    """Read one ZIP member in bounded chunks, validating the stored CRC.
+def _read_zip_member_bounded(data: bytes, info: zipfile.ZipInfo) -> bytes:
+    """Read and validate a member without trusting central size limits.
 
-    Reading in bounded chunks caps the decompressed size even when the
-    central directory lies about file_size, and reaching a clean stream EOF
-    makes zipfile verify the stored CRC instead of trusting metadata.
+    Args:
+        data: complete ZIP archive bytes.
+        info: member metadata parsed from the central directory.
 
     Raises:
-        ReleaseContractError: when the member expands beyond the member
-            size bound.
-        zipfile.BadZipFile: when the member data or CRC is corrupt.
+        ReleaseContractError: when the local header, compressed span, payload
+            length, terminal block, CRC, or size bound is invalid.
     """
-    chunks: list[bytes] = []
-    total = 0
-    with archive.open(info, "r") as stream:
-        while True:
-            chunk = stream.read(1024 * 1024)
+    header_offset = info.header_offset
+    if header_offset < 0 or header_offset + 30 > len(data):
+        raise ReleaseContractError(
+            f"zip member {info.filename!r} has a short local header"
+        )
+    header = data[header_offset : header_offset + 30]
+    if header[:4] != b"PK\x03\x04":
+        raise ReleaseContractError(
+            f"zip member {info.filename!r} has an invalid local header"
+        )
+    name_length = int.from_bytes(header[26:28], "little")
+    extra_length = int.from_bytes(header[28:30], "little")
+    data_offset = header_offset + 30 + name_length + extra_length
+    data_end = data_offset + info.compress_size
+    if data_offset > len(data) or data_end > len(data):
+        raise ReleaseContractError(
+            f"zip member {info.filename!r} has a short compressed span"
+        )
+    span = data[data_offset:data_end]
+
+    if info.compress_type == zipfile.ZIP_STORED:
+        payload = span
+    else:
+        decompressor = zlib.decompressobj(wbits=-15)
+        chunks: list[bytes] = []
+        total = 0
+        for offset in range(0, len(span), 64 * 1024):
+            pending = span[offset : offset + 64 * 1024]
+            while pending:
+                chunk = decompressor.decompress(
+                    pending, max_length=ZIP_MEMBER_LIMIT_BYTES - total + 1
+                )
+                total += len(chunk)
+                if total > ZIP_MEMBER_LIMIT_BYTES:
+                    raise ReleaseContractError(
+                        f"zip member {info.filename!r} expands beyond the "
+                        f"{ZIP_MEMBER_LIMIT_BYTES}-byte bound"
+                    )
+                chunks.append(chunk)
+                pending = decompressor.unconsumed_tail
+        while not decompressor.eof:
+            chunk = decompressor.decompress(
+                b"", max_length=ZIP_MEMBER_LIMIT_BYTES - total + 1
+            )
             if not chunk:
                 break
             total += len(chunk)
@@ -475,7 +514,29 @@ def _read_zip_member_bounded(archive: zipfile.ZipFile, info: zipfile.ZipInfo) ->
                     f"{ZIP_MEMBER_LIMIT_BYTES}-byte bound"
                 )
             chunks.append(chunk)
-    return b"".join(chunks)
+        if not decompressor.eof:
+            raise ReleaseContractError(
+                f"zip member {info.filename!r} lacks a terminal block"
+            )
+        if decompressor.unused_data:
+            raise ReleaseContractError(
+                f"zip member {info.filename!r} has data after its deflate stream"
+            )
+        payload = b"".join(chunks)
+
+    if len(payload) != info.file_size:
+        raise ReleaseContractError(
+            f"zip member {info.filename!r} size mismatch: declared {info.file_size}, "
+            f"actual {len(payload)}"
+        )
+    if len(payload) > ZIP_MEMBER_LIMIT_BYTES:
+        raise ReleaseContractError(
+            f"zip member {info.filename!r} expands beyond the "
+            f"{ZIP_MEMBER_LIMIT_BYTES}-byte bound"
+        )
+    if zlib.crc32(payload) & 0xFFFFFFFF != info.CRC:
+        raise ReleaseContractError(f"zip member {info.filename!r} has a CRC mismatch")
+    return payload
 
 
 def validate_zip_archive(data: bytes) -> list[str]:
@@ -535,10 +596,16 @@ def validate_zip_archive(data: bytes) -> list[str]:
                     f"method {info.compress_type}"
                 )
                 return problems
-            _read_zip_member_bounded(archive, info)
+            _read_zip_member_bounded(data, info)
     except ReleaseContractError as error:
         problems.append(str(error))
-    except (zipfile.BadZipFile, NotImplementedError, OSError, EOFError) as error:
+    except (
+        zipfile.BadZipFile,
+        NotImplementedError,
+        OSError,
+        EOFError,
+        zlib.error,
+    ) as error:
         problems.append(f"unreadable archive: {error}")
     return problems
 

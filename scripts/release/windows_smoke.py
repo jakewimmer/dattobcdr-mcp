@@ -114,12 +114,11 @@ def load_and_verify_zip(staging_dir: Path, expected_version: str) -> bytes:
         OSError: when files cannot be read.
     """
     expected = {WINDOWS_ARCHIVE_NAME, MANIFEST_NAME}
-    names = {
-        entry.name
-        for entry in staging_dir.iterdir()
-        if entry.is_file() and not entry.name.startswith(".")
-    }
-    if names != expected:
+    entries = list(staging_dir.iterdir())
+    names = {entry.name for entry in entries}
+    if names != expected or any(
+        entry.is_symlink() or not entry.is_file() for entry in entries
+    ):
         raise SmokeError(
             f"staging must contain exactly {sorted(expected)}, found {sorted(names)}"
         )
@@ -315,12 +314,30 @@ class StdioSession:
             raise SmokeError("synthetic credential values leaked to stderr")
 
     def finish(self) -> None:
-        """Kill the process if still running and join the reader threads."""
+        """Stop the process, join readers, and close every process pipe."""
         if self.process.poll() is None:
             self.process.kill()
             self.process.wait(timeout=10)
         for reader in self._readers:
-            reader.join(timeout=10)
+            reader.join()
+        for pipe in (self.process.stdin, self.process.stdout, self.process.stderr):
+            if pipe is not None and not pipe.closed:
+                pipe.close()
+
+    def assert_remaining_stdout_is_json_rpc(self) -> None:
+        """Require every stdout line after the expected response to be JSON-RPC."""
+        while True:
+            line = self.stdout_lines.get_nowait()
+            if line is None:
+                return
+            if not line.strip():
+                continue
+            try:
+                frame = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise SmokeError(f"stdout line is not JSON: {line!r}: {error}") from error
+            if not isinstance(frame, dict) or frame.get("jsonrpc") != "2.0":
+                raise SmokeError(f"stdout line is not JSON-RPC: {line!r}")
 
 
 def assert_stdio_inventory(exe_path: Path, expected_version: str) -> list[str]:
@@ -375,6 +392,8 @@ def assert_stdio_inventory(exe_path: Path, expected_version: str) -> list[str]:
                 f"tools/list returned {names}, expected {sorted(EXPECTED_TOOL_NAMES)}"
             )
         session.close_stdin_and_wait()
+        session.finish()
+        session.assert_remaining_stdout_is_json_rpc()
     finally:
         session.finish()
     session.assert_stderr_is_credential_free()

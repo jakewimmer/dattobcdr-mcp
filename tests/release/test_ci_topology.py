@@ -102,6 +102,18 @@ class CiRequiredJobsContractTests(unittest.TestCase):
         self.assertIn("scripts/ci/require_all_jobs_succeeded.py", checks)
         for job in MANDATORY_JOBS:
             self.assertIn(f'"{job}=$', checks)
+        for env_line in (
+            "RUST_CHECKS_RESULT: ${{ needs.rust-checks.result }}",
+            "WINDOWS_TESTS_RESULT: ${{ needs.windows-tests.result }}",
+            "RELEASE_CONTRACTS_RESULT: ${{ needs.release-contracts.result }}",
+        ):
+            self.assertIn(env_line, checks)
+        for argument in (
+            '"rust-checks=$RUST_CHECKS_RESULT"',
+            '"windows-tests=$WINDOWS_TESTS_RESULT"',
+            '"release-contracts=$RELEASE_CONTRACTS_RESULT"',
+        ):
+            self.assertIn(argument, checks)
 
     def test_no_mandatory_job_can_be_soft_skipped(self):
         for name, section in self.ci_jobs.items():
@@ -111,10 +123,30 @@ class CiRequiredJobsContractTests(unittest.TestCase):
 
     def test_staged_windows_smoke_gates_publish_and_notification(self):
         release_jobs = job_sections(read(RELEASE_YML))
-        self.assertIn("needs.staged-windows-smoke.result == 'success'", release_jobs["publish"])
-        self.assertIn(
-            "needs.published-windows-smoke.result == 'success'", release_jobs["notify-tap"]
-        )
+        expected = {
+            "publish": (
+                ["gate", "build", "windows-build", "manifest", "staged-windows-smoke"],
+                "${{ !cancelled() && github.event_name == 'push' && "
+                "needs.gate.result == 'success' && needs.build.result == 'success' && "
+                "needs.windows-build.result == 'success' && "
+                "needs.manifest.result == 'success' && "
+                "needs.staged-windows-smoke.result == 'success' }}",
+            ),
+            "notify-tap": (
+                ["gate", "verify", "published-windows-smoke"],
+                "${{ !cancelled() && github.event_name == 'push' && "
+                "needs.gate.result == 'success' && needs.verify.result == 'success' && "
+                "needs.published-windows-smoke.result == 'success' }}",
+            ),
+        }
+        for job_name, (needs_list, expected_condition) in expected.items():
+            section = release_jobs[job_name]
+            needs = re.search(r"^    needs: \[([^\]]+)\]$", section, re.MULTILINE)
+            self.assertIsNotNone(needs, section)
+            self.assertEqual([name.strip() for name in needs.group(1).split(",")], needs_list)
+            condition = re.search(r"^    if: (.+)$", section, re.MULTILINE)
+            self.assertIsNotNone(condition, section)
+            self.assertEqual(condition.group(1), expected_condition)
 
     def test_approval_workflow_runs_on_slim_and_keeps_read_only_probe(self):
         approve_jobs = job_sections(read(APPROVE_YML))
