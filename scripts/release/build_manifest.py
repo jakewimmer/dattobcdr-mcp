@@ -53,7 +53,7 @@ def build_manifest_text(payloads: dict[str, bytes]) -> str:
         ReleaseContractError: when the staged set is not exactly the four
             expected archives or a self-parse round trip disagrees.
     """
-    problems = check_asset_name_set(payloads)
+    problems = check_asset_name_set(payloads, expected=ARCHIVE_NAMES)
     if problems:
         raise ReleaseContractError("; ".join(problems))
     lines = [f"{sha256_hex(payloads[name])}  {name}" for name in sorted(ARCHIVE_NAMES)]

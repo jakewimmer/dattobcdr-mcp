@@ -109,16 +109,22 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def check_asset_name_set(names: Iterable[str]) -> list[str]:
-    """Validate that asset names are exactly the expected release set.
+def check_asset_name_set(
+    names: Iterable[str], expected: Iterable[str] | None = None
+) -> list[str]:
+    """Validate that asset names are exactly the expected set.
 
     Args:
         names: asset names as reported by a release or staging directory.
+        expected: the required name set; defaults to the full published
+            asset set (four archives plus the manifest). Callers checking a
+            pre-manifest staging directory pass expected=ARCHIVE_NAMES.
 
     Returns:
         A list of human-readable problems; empty when the set matches
         exactly (no duplicates, no missing names, no unexpected names).
     """
+    required = frozenset(expected) if expected is not None else EXPECTED_ASSET_NAMES
     problems: list[str] = []
     seen: dict[str, int] = {}
     for name in names:
@@ -126,9 +132,9 @@ def check_asset_name_set(names: Iterable[str]) -> list[str]:
     for name, count in sorted(seen.items()):
         if count > 1:
             problems.append(f"duplicate asset name {name!r} appears {count} times")
-    for name in sorted(set(seen) - EXPECTED_ASSET_NAMES):
+    for name in sorted(set(seen) - required):
         problems.append(f"unexpected asset name {name!r}")
-    for name in sorted(EXPECTED_ASSET_NAMES - set(seen)):
+    for name in sorted(required - set(seen)):
         problems.append(f"missing asset {name!r}")
     return problems
 
