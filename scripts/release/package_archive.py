@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 # pattern: Imperative Shell
-"""Package one built dattobcdr-mcp binary into its release .tar.gz archive.
+"""Package one built dattobcdr-mcp binary into its release archive.
 
-Reads the built binary from disk, delegates archive encoding to
-release_core.build_archive_bytes, self-validates the result, and writes the
-archive named dattobcdr-mcp-<target>.tar.gz.
+Reads the built binary from disk, resolves the archive contract from the
+known target (never from a supplied suffix), delegates archive encoding to
+release_core, self-validates the result, and writes the archive named
+dattobcdr-mcp-<target>.tar.gz, or dattobcdr-mcp-<target>.zip for the
+Windows target.
 
 Usage:
 
     python3 scripts/release/package_archive.py \
         --binary target/release/<target>/dattobcdr-mcp \
         --target <target> \
-        --output dist/dattobcdr-mcp-<target>.tar.gz
+        --output dist/<expected-archive-name>
 """
 
 from __future__ import annotations
@@ -22,11 +24,13 @@ import sys
 from pathlib import Path
 
 from release_core import (
-    BINARY_NAME,
+    WINDOWS_ARCHIVE_NAME,
     ReleaseContractError,
+    archive_contract_for_target,
     build_archive_bytes,
+    build_zip_archive_bytes,
     sha256_hex,
-    validate_archive,
+    validate_release_archive,
 )
 
 
@@ -34,14 +38,24 @@ def read_packaged_binary(path: Path) -> bytes:
     """Read the built binary, refusing anything unusual.
 
     Raises:
-        ReleaseContractError: when the path is not a regular executable file.
+        ReleaseContractError: when the path is not a regular file, or is
+            not executable on POSIX systems.
         OSError: when the file cannot be read.
     """
     if not path.is_file():
         raise ReleaseContractError(f"{path} is not a regular file")
-    if not os.access(path, os.X_OK):
+    # Windows files carry no Unix executable bit, so the POSIX access check
+    # is enforced on POSIX hosts only.
+    if os.name == "posix" and not os.access(path, os.X_OK):
         raise ReleaseContractError(f"{path} is not executable")
     return path.read_bytes()
+
+
+def build_archive(name: str, payload: bytes) -> bytes:
+    """Encode the payload as the archive the name's contract requires."""
+    if name == WINDOWS_ARCHIVE_NAME:
+        return build_zip_archive_bytes(payload)
+    return build_archive_bytes(payload)
 
 
 def main() -> int:
@@ -54,19 +68,23 @@ def main() -> int:
     parser.add_argument("--output", required=True, type=Path, help="archive path to write")
     args = parser.parse_args()
 
-    expected_name = f"{BINARY_NAME}-{args.target}.tar.gz"
-    if args.output.name != expected_name:
+    try:
+        archive_name, _format = archive_contract_for_target(args.target)
+    except ReleaseContractError as error:
+        print(f"failed to package {args.target}: {error}", file=sys.stderr)
+        return 1
+    if args.output.name != archive_name:
         print(
             f"output name {args.output.name!r} does not match target {args.target!r}; "
-            f"expected {expected_name!r}",
+            f"expected {archive_name!r}",
             file=sys.stderr,
         )
         return 1
 
     try:
         payload = read_packaged_binary(args.binary)
-        archive_bytes = build_archive_bytes(payload)
-        problems = validate_archive(archive_bytes)
+        archive_bytes = build_archive(archive_name, payload)
+        problems = validate_release_archive(archive_name, archive_bytes)
         if problems:
             print(
                 "packaged archive failed self-validation: " + "; ".join(problems),

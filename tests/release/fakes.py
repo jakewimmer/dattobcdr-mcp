@@ -7,11 +7,15 @@ import _support  # noqa: F401
 from release_core import (  # noqa: E402
     ARCHIVE_NAMES,
     MANIFEST_NAME,
+    WINDOWS_ARCHIVE_NAME,
     build_archive_bytes,
+    build_zip_archive_bytes,
+    expected_asset_names,
     sha256_hex,
 )
 
 FAKE_BINARY = b"\x7fELF-fake-dattobcdr-mcp-binary-payload"
+FAKE_WINDOWS_BINARY = b"MZ-fake-dattobcdr-mcp-windows-binary-payload"
 
 
 class FakeTransport:
@@ -76,15 +80,25 @@ class FakeTransport:
         return {call[1] for call in self.calls}
 
 
-def staged_assets(binary_payload: bytes = FAKE_BINARY) -> dict[str, bytes]:
-    """Build a valid staged-asset set: four archives plus a matching manifest."""
+def staged_assets(
+    binary_payload: bytes = FAKE_BINARY,
+    tag: str = "v0.1.0",
+    windows_payload: bytes = FAKE_WINDOWS_BINARY,
+) -> dict[str, bytes]:
+    """Build a valid staged-asset set for a tag's contract.
+
+    v0.1.0 stages the four Unix archives plus a matching manifest; v0.1.1
+    and later also stage the Windows ZIP built from the Windows payload.
+    """
     payloads = {name: build_archive_bytes(binary_payload) for name in ARCHIVE_NAMES}
-    lines = [f"{sha256_hex(payloads[name])}  {name}" for name in sorted(ARCHIVE_NAMES)]
-    payloads[MANIFEST_NAME] = ("\n".join(lines) + "\n").encode("ascii")
+    if WINDOWS_ARCHIVE_NAME in expected_asset_names(tag):
+        payloads[WINDOWS_ARCHIVE_NAME] = build_zip_archive_bytes(windows_payload)
+    payloads[MANIFEST_NAME] = manifest_bytes(payloads)
     return payloads
 
 
 def manifest_bytes(payloads: dict[str, bytes]) -> bytes:
-    """Render the SHA256SUMS text for already-built archive payloads."""
-    lines = [f"{sha256_hex(payloads[name])}  {name}" for name in sorted(ARCHIVE_NAMES)]
+    """Render the SHA256SUMS text covering exactly the given archive names."""
+    archive_names = sorted(name for name in payloads if name != MANIFEST_NAME)
+    lines = [f"{sha256_hex(payloads[name])}  {name}" for name in archive_names]
     return ("\n".join(lines) + "\n").encode("ascii")

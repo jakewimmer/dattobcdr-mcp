@@ -17,6 +17,7 @@ on:
       - synchronize
       - reopened
       - ready_for_review
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -34,7 +35,7 @@ jobs:
       github.actor == 'dependabot[bot]'
       && github.repository == 'jakewimmer/dattobcdr-mcp'
       && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 10
     steps:
       # Reads PR metadata only; no source checkout happens anywhere.
@@ -64,3 +65,18 @@ jobs:
               exit 1
               ;;
           esac
+
+  capability-smoke:
+    # Read-only hosted check (workflow_dispatch only) that the approval
+    # toolchain works on ubuntu-slim: gh version and repository metadata
+    # only. It never reviews, approves, checks out, or writes anything.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      - name: gh version
+        run: gh --version
+      - name: Read-only repository metadata check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api "repos/$GITHUB_REPOSITORY" --jq .full_name

@@ -12,7 +12,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  checks:
+  rust-checks:
+    # Heavy Linux Rust checks stay on the full ubuntu-latest VM.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -27,8 +28,35 @@ jobs:
           tool: cargo-nextest@0.9.154
       - name: Tests
         run: cargo nextest run --all-targets --locked
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Release build
+        run: cargo build --release --locked
+
+  windows-tests:
+    # Native Windows test pass on the windows-2025 VM, including the stdio
+    # and logging suites.
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      # Non-FIPS aws-lc-sys builds use its documented prebuilt NASM objects
+      # when no NASM assembler is installed on the runner.
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+      - name: Install nextest
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-nextest@0.9.154
+      - name: Native tests
+        run: cargo nextest run --all-targets --locked
+
+  release-contracts:
+    # Small Python/workflow validation fits the minimal ubuntu-slim runner.
+    runs-on: ubuntu-slim
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install actionlint (pinned release)
@@ -54,5 +82,24 @@ jobs:
         run: python3 -m unittest discover -s tests/release
       - name: Validate workflows
         run: actionlint .github/workflows/ci.yml .github/workflows/dependabot-approve.yml .github/workflows/release.yml
-      - name: Release build
-        run: cargo build --release --locked
+
+  checks:
+    # Always-running aggregate that keeps the historical `checks` CI result
+    # name. It succeeds only when EVERY mandatory job above succeeded; a
+    # failed, cancelled, or skipped dependency fails this job.
+    if: always()
+    needs: [rust-checks, windows-tests, release-contracts]
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Aggregate mandatory job results
+        env:
+          RUST_CHECKS_RESULT: ${{ needs.rust-checks.result }}
+          WINDOWS_TESTS_RESULT: ${{ needs.windows-tests.result }}
+          RELEASE_CONTRACTS_RESULT: ${{ needs.release-contracts.result }}
+        run: |
+          python3 scripts/ci/require_all_jobs_succeeded.py \
+            "rust-checks=$RUST_CHECKS_RESULT" \
+            "windows-tests=$WINDOWS_TESTS_RESULT" \
+            "release-contracts=$RELEASE_CONTRACTS_RESULT"

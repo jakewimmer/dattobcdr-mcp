@@ -23,13 +23,13 @@ from pathlib import Path
 
 from github_transport import GitHubApiError, GitHubTransport
 from release_core import (
-    ARCHIVE_NAMES,
-    EXPECTED_ASSET_NAMES,
     MANIFEST_NAME,
     PACKAGE_NAME,
     ReleaseContractError,
     check_asset_name_set,
     divergent_assets,
+    expected_archive_names,
+    expected_asset_names,
     extra_assets,
     missing_assets,
     parse_checksum_manifest,
@@ -37,7 +37,7 @@ from release_core import (
     release_body,
     release_metadata_problems,
     tag_version,
-    validate_archive,
+    validate_release_archive,
     verify_asset_payloads,
 )
 
@@ -46,36 +46,44 @@ class PublishError(RuntimeError):
     """Raised when publication cannot proceed safely."""
 
 
-def load_staging(staging_dir: Path) -> dict[str, bytes]:
+def load_staging(staging_dir: Path, tag: str) -> dict[str, bytes]:
     """Load and fully validate the staged release assets from disk.
+
+    The expected asset set comes from the tag's contract: four Unix
+    archives plus the manifest for v0.1.0, plus the Windows ZIP for v0.1.1
+    and later.
 
     Raises:
         PublishError: when the staging directory does not hold exactly the
             expected assets, or any staged bytes fail validation. The
             message directs the operator to the original artifacts instead
             of rebuilding, because a rebuild can diverge silently.
+        ReleaseContractError: when the tag has no defined asset contract.
         OSError: when files cannot be read.
     """
+    expected = expected_asset_names(tag)
     names = [
         entry.name
         for entry in sorted(staging_dir.iterdir())
         if entry.is_file() and not entry.name.startswith(".")
     ]
-    problems = check_asset_name_set(names)
+    problems = check_asset_name_set(names, expected)
     if problems:
         raise PublishError(
             "staging artifacts are incomplete or unexpected (do not rebuild; "
             "re-run with the original build artifacts): " + "; ".join(problems)
         )
     payloads = {name: (staging_dir / name).read_bytes() for name in names}
-    manifest = parse_checksum_manifest(payloads[MANIFEST_NAME].decode("ascii"))
+    manifest = parse_checksum_manifest(
+        payloads[MANIFEST_NAME].decode("ascii"), expected_archive_names(tag)
+    )
     problems = verify_asset_payloads(manifest, payloads)
     if problems:
         raise PublishError(
             "staged artifacts fail checksum validation: " + "; ".join(problems)
         )
-    for name in ARCHIVE_NAMES:
-        problems = validate_archive(payloads[name])
+    for name in sorted(expected - {MANIFEST_NAME}):
+        problems = validate_release_archive(name, payloads[name])
         if problems:
             raise PublishError(f"staged archive {name!r} is invalid: " + "; ".join(problems))
     return payloads
@@ -113,7 +121,7 @@ def verify_published_release(
     if problems:
         raise PublishError("; ".join(problems))
     names = release_asset_names(release)
-    problems = check_asset_name_set(names)
+    problems = check_asset_name_set(names, expected_asset_names(tag))
     if problems:
         raise PublishError("published release has wrong assets: " + "; ".join(problems))
     downloaded = download_release_assets(transport, release, names)
@@ -162,7 +170,10 @@ def upload_asset(
 
 
 def upload_missing_assets(
-    transport: GitHubTransport, release: dict, staged: dict[str, bytes]
+    transport: GitHubTransport,
+    release: dict,
+    staged: dict[str, bytes],
+    expected: frozenset[str],
 ) -> None:
     """Reuse identical existing assets, upload only missing ones, never delete.
 
@@ -171,7 +182,7 @@ def upload_missing_assets(
             between an existing asset and the staged artifact (safe stop).
     """
     existing_names = release_asset_names(release)
-    problems = extra_assets(EXPECTED_ASSET_NAMES, existing_names)
+    problems = extra_assets(expected, existing_names)
     if problems:
         raise PublishError(
             "draft has unexpected assets (never deleted automatically): " + "; ".join(problems)
@@ -183,7 +194,7 @@ def upload_missing_assets(
             "existing draft assets differ from staged bytes; refusing to overwrite: "
             + "; ".join(divergent)
         )
-    for name in missing_assets(EXPECTED_ASSET_NAMES, existing_names):
+    for name in missing_assets(expected, existing_names):
         upload_asset(transport, release, name, staged[name])
         print(f"uploaded {name}")
 
@@ -198,7 +209,7 @@ def verify_and_publish_draft(
     if status != 200 or not isinstance(refreshed, dict):
         raise PublishError(f"refreshing the draft failed with HTTP {status}")
     names = release_asset_names(refreshed)
-    problems = check_asset_name_set(names)
+    problems = check_asset_name_set(names, expected_asset_names(release["tag_name"]))
     if problems:
         raise PublishError("draft assets are incomplete: " + "; ".join(problems))
     downloaded = download_release_assets(transport, refreshed, names)
@@ -226,7 +237,7 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        staged = load_staging(args.staging)
+        staged = load_staging(args.staging, args.tag)
         transport = GitHubTransport.from_environment()
         release = fetch_release(transport, args.repository, args.tag)
         if release is not None and not release.get("draft"):
@@ -234,7 +245,9 @@ def main() -> int:
             return 0
         if release is None:
             release = create_draft(transport, args.repository, args.tag, args.sha)
-        upload_missing_assets(transport, release, staged)
+        upload_missing_assets(
+            transport, release, staged, expected_asset_names(args.tag)
+        )
         verify_and_publish_draft(transport, args.repository, release, staged)
         print(f"published {args.repository} release {args.tag} (commit {args.sha})")
         return 0

@@ -61,13 +61,13 @@ class ReleaseWorkflowPinningTests(unittest.TestCase):
             )
 
     def test_upload_artifacts_retained_bounded(self):
-        # Two file-level steps: the matrix build step expands to four uploads
-        # at runtime, plus the manifest upload.
+        # Three file-level steps: the matrix build step expands to four
+        # uploads at runtime, plus the Windows archive and manifest uploads.
         self.assertRegex(self.text, r"retention-days:\s*7")
-        self.assertEqual(self.text.count("retention-days: 7"), 2)
+        self.assertEqual(self.text.count("retention-days: 7"), 3)
 
     def test_uploads_fail_on_missing_files(self):
-        self.assertEqual(self.text.count("if-no-files-found: error"), 2)
+        self.assertEqual(self.text.count("if-no-files-found: error"), 3)
 
 
 class ReleaseWorkflowPermissionTests(unittest.TestCase):
@@ -138,11 +138,14 @@ class ReleaseSmokeAndPackagingTests(unittest.TestCase):
 
     def test_smoke_tests_run_without_datto_credentials(self):
         runs = [block for block in run_blocks(self.text) if "--version" in block or "--help" in block]
-        self.assertEqual(len(runs), 2)
-        for block in runs:
-            self.assertIn(
-                "env -u DATTO_BCDR_API_USERNAME -u DATTO_BCDR_API_PASSWORD", block
-            )
+        self.assertEqual(len(runs), 4)
+        unix = [block for block in runs if "env -u DATTO_BCDR_API_USERNAME -u DATTO_BCDR_API_PASSWORD" in block]
+        self.assertEqual(len(unix), 2)
+        windows = [block for block in runs if "Remove-Item Env:DATTO_BCDR_API_USERNAME" in block]
+        self.assertEqual(len(windows), 2)
+        for block in windows:
+            self.assertIn("dattobcdr-mcp.exe", block)
+            self.assertIn("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }", block)
 
     def test_release_build_uses_locked_targeted_build(self):
         self.assertIn(
@@ -171,8 +174,61 @@ class ReleaseSmokeAndPackagingTests(unittest.TestCase):
         self.assertIn("repositories: homebrew-tools", self.text)
         self.assertIn("GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}", self.text)
 
+    def test_windows_build_job_builds_locked_msvc_binary(self):
+        windows = self.text[self.text.index("  windows-build:") : self.text.index("  manifest:")]
+        self.assertIn("runs-on: windows-2025", windows)
+        self.assertIn(
+            "cargo build --release --locked --package dattobcdr-mcp --bin dattobcdr-mcp "
+            "--target x86_64-pc-windows-msvc",
+            windows,
+        )
+        self.assertIn(
+            '--output "dist/dattobcdr-mcp-x86_64-pc-windows-msvc.zip"', windows
+        )
+        self.assertIn('AWS_LC_SYS_PREBUILT_NASM: "1"', windows)
+        self.assertIn("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }", windows)
+        self.assertIn("name: release-archive-x86_64-pc-windows-msvc", windows)
+
+    def test_staged_windows_smoke_gates_publication(self):
+        publish = self.text[self.text.index("  publish:") : self.text.index("  verify:")]
+        self.assertIn("needs.staged-windows-smoke.result == 'success'", publish)
+        self.assertIn("needs.windows-build.result == 'success'", publish)
+
+    def test_published_windows_smoke_downloads_and_smokes_the_public_zip(self):
+        published = self.text[
+            self.text.index("  published-windows-smoke:") : self.text.index("  notify-tap:")
+        ]
+        self.assertIn("runs-on: windows-2025", published)
+        self.assertIn("releases/download/$env:RELEASE_TAG/", published)
+        self.assertIn("windows_smoke.py --staging downloads", published)
+
+    def test_published_windows_smoke_gates_notification(self):
+        notify = self.text[
+            self.text.index("  notify-tap:") : self.text.index("  slim-capability-probe:")
+        ]
+        self.assertIn("needs.published-windows-smoke.result == 'success'", notify)
+
     def test_only_the_notification_job_uses_the_app_key(self):
-        self.assertEqual(self.text.count("HOMEBREW_APP_PRIVATE_KEY"), 1)
+        # The notification job and the dispatch-only capability probe both
+        # mint App tokens, but only the notification job grants write.
+        self.assertEqual(self.text.count("HOMEBREW_APP_PRIVATE_KEY"), 2)
+        notify = self.text[
+            self.text.index("  notify-tap:") : self.text.index("  slim-capability-probe:")
+        ]
+        probe = self.text[self.text.index("  slim-capability-probe:") :]
+        self.assertEqual(notify.count("HOMEBREW_APP_PRIVATE_KEY"), 1)
+        self.assertEqual(probe.count("HOMEBREW_APP_PRIVATE_KEY"), 1)
+        self.assertIn("permission-contents: write", notify)
+        self.assertNotIn("permission-contents: write", probe)
+        self.assertIn("permission-contents: read", probe)
+        self.assertNotIn("actions/checkout", probe)
+
+    def test_capability_probe_never_dispatches(self):
+        probe = self.text[self.text.index("  slim-capability-probe:") :]
+        self.assertIn("if: github.event_name == 'workflow_dispatch'", probe)
+        for forbidden in ("repository_dispatch", "/dispatches", "POST "):
+            self.assertNotIn(forbidden, probe)
+        self.assertIn("gh api repos/jakewimmer/homebrew-tools --jq .full_name", probe)
 
 
 class CiWorkflowContractTests(unittest.TestCase):

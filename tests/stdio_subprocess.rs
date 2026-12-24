@@ -4,7 +4,8 @@
 //!
 //! Every subprocess runs with a cleared environment so inherited real
 //! credentials can never be used; only explicitly supplied synthetic values
-//! are visible to the binary.
+//! and (on Windows) loader-required system variables are visible to the
+//! binary.
 
 use std::process::Stdio;
 use std::sync::Arc;
@@ -19,6 +20,14 @@ const BIN: &str = env!("CARGO_BIN_EXE_dattobcdr-mcp");
 const SYNTHETIC_USER: &str = "synthetic-user";
 const SYNTHETIC_PASS: &str = "synthetic-pass";
 
+/// Windows system variables the process loader and Winsock need even in a
+/// cleared environment. Only these OS-level values are inherited; credentials
+/// and application configuration never are. Without SystemRoot a cleared
+/// environment cannot start a Windows process at all.
+#[cfg(windows)]
+const REQUIRED_WINDOWS_SYSTEM_VARS: [&str; 5] =
+    ["SystemRoot", "SystemDrive", "COMSPEC", "TEMP", "TMP"];
+
 fn isolated_command(extra_env: &[(&str, &str)]) -> Command {
     let mut cmd = Command::new(BIN);
     cmd.env_clear();
@@ -26,6 +35,12 @@ fn isolated_command(extra_env: &[(&str, &str)]) -> Command {
         "PATH",
         std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned()),
     );
+    #[cfg(windows)]
+    for name in REQUIRED_WINDOWS_SYSTEM_VARS {
+        if let Ok(value) = std::env::var(name) {
+            cmd.env(name, value);
+        }
+    }
     for (name, value) in extra_env {
         cmd.env(name, value);
     }

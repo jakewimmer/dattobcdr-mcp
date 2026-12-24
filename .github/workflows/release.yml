@@ -119,10 +119,62 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  windows-build:
+    needs: gate
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.gate.result == 'success') }}
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      # Non-FIPS aws-lc-sys builds use its documented prebuilt NASM objects
+      # when no NASM assembler is installed on the runner.
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - name: Check out the gated commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.sha || github.sha }}
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          target: x86_64-pc-windows-msvc
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build release binary
+        run: |
+          cargo build --release --locked --package dattobcdr-mcp --bin dattobcdr-mcp --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Smoke test --version without Datto credentials
+        run: |
+          Remove-Item Env:DATTO_BCDR_API_USERNAME -ErrorAction SilentlyContinue
+          Remove-Item Env:DATTO_BCDR_API_PASSWORD -ErrorAction SilentlyContinue
+          & "target/x86_64-pc-windows-msvc/release/dattobcdr-mcp.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Smoke test --help without Datto credentials
+        run: |
+          Remove-Item Env:DATTO_BCDR_API_USERNAME -ErrorAction SilentlyContinue
+          Remove-Item Env:DATTO_BCDR_API_PASSWORD -ErrorAction SilentlyContinue
+          & "target/x86_64-pc-windows-msvc/release/dattobcdr-mcp.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package Windows archive
+        run: |
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue dist
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          python scripts/release/package_archive.py --binary "target/x86_64-pc-windows-msvc/release/dattobcdr-mcp.exe" --target x86_64-pc-windows-msvc --output "dist/dattobcdr-mcp-x86_64-pc-windows-msvc.zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Stage Windows archive artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-archive-x86_64-pc-windows-msvc
+          path: dist/dattobcdr-mcp-x86_64-pc-windows-msvc.zip
+          retention-days: 7
+          if-no-files-found: error
+
   manifest:
-    needs: [gate, build]
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
-    runs-on: ubuntu-24.04
+    needs: [gate, build, windows-build]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.windows-build.result == 'success' }}
+    runs-on: ubuntu-slim
     timeout-minutes: 15
     steps:
       - name: Check out the gated commit
@@ -149,9 +201,45 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  staged-windows-smoke:
+    # Native Windows verification of the staged ZIP before publication:
+    # verify the staged SHA256SUMS and archive, extract the sole member,
+    # and run the extracted executable.
+    needs: [gate, build, windows-build, manifest]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.windows-build.result == 'success' && needs.manifest.result == 'success' }}
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Check out the gated commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.sha || github.sha }}
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Download the staged Windows archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-archive-x86_64-pc-windows-msvc
+          path: staging
+      - name: Download the staged manifest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-manifest
+          path: staging
+      - name: Smoke the staged Windows binary
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: |
+          $arguments = @('scripts/release/windows_smoke.py', '--staging', 'staging')
+          if ($env:RELEASE_TAG) { $arguments += @('--tag', $env:RELEASE_TAG) }
+          python @arguments
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   publish:
-    needs: [gate, build, manifest]
-    if: ${{ !cancelled() && github.event_name == 'push' && needs.gate.result == 'success' && needs.build.result == 'success' && needs.manifest.result == 'success' }}
+    needs: [gate, build, windows-build, manifest, staged-windows-smoke]
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.gate.result == 'success' && needs.build.result == 'success' && needs.windows-build.result == 'success' && needs.manifest.result == 'success' && needs.staged-windows-smoke.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -211,10 +299,43 @@ jobs:
             --tag "$GITHUB_REF_NAME" \
             --sha "$RELEASE_SHA"
 
+  published-windows-smoke:
+    # Native Windows verification of the actual published ZIP: download the
+    # public archive and manifest, and repeat the extracted-exe smoke.
+    needs: [gate, publish]
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.gate.result == 'success' && needs.publish.result == 'success' }}
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Check out the gated commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Download the published Windows ZIP and manifest
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          New-Item -ItemType Directory -Force -Path downloads | Out-Null
+          curl.exe -fsSL --retry 3 -o "downloads/dattobcdr-mcp-x86_64-pc-windows-msvc.zip" "https://github.com/$env:REPOSITORY/releases/download/$env:RELEASE_TAG/dattobcdr-mcp-x86_64-pc-windows-msvc.zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          curl.exe -fsSL --retry 3 -o "downloads/SHA256SUMS" "https://github.com/$env:REPOSITORY/releases/download/$env:RELEASE_TAG/SHA256SUMS"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Smoke the published Windows binary
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python scripts/release/windows_smoke.py --staging downloads --tag "$env:RELEASE_TAG"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   notify-tap:
-    needs: [gate, verify]
-    if: ${{ !cancelled() && github.event_name == 'push' && needs.gate.result == 'success' && needs.verify.result == 'success' }}
-    runs-on: ubuntu-24.04
+    needs: [gate, verify, published-windows-smoke]
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.gate.result == 'success' && needs.verify.result == 'success' && needs.published-windows-smoke.result == 'success' }}
+    runs-on: ubuntu-slim
     timeout-minutes: 10
     steps:
       - name: Mint a short-lived tap installation token
@@ -243,3 +364,26 @@ jobs:
             --event-type homebrew-tools-release \
             --source-repository "$GITHUB_REPOSITORY" \
             --tag "$GITHUB_REF_NAME"
+
+  slim-capability-probe:
+    # Read-only hosted check (workflow_dispatch only) that the notification
+    # setup works on ubuntu-slim: mint the scoped App token and read tap
+    # metadata. It never dispatches and never writes anything.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      - name: Mint a short-lived read-only tap installation token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.HOMEBREW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOMEBREW_APP_PRIVATE_KEY }}
+          owner: jakewimmer
+          repositories: homebrew-tools
+          permission-contents: read
+      - name: Read-only tap metadata check
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          gh api repos/jakewimmer/homebrew-tools --jq .full_name

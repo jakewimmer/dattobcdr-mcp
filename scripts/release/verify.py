@@ -20,15 +20,16 @@ import sys
 
 from github_transport import GitHubApiError, GitHubTransport
 from release_core import (
-    ARCHIVE_NAMES,
     MANIFEST_NAME,
     ReleaseContractError,
     check_asset_name_set,
+    expected_archive_names,
+    expected_asset_names,
     is_canonical_tag,
     parse_checksum_manifest,
     release_asset_names,
     release_metadata_problems,
-    validate_archive,
+    validate_release_archive,
     verify_asset_payloads,
 )
 
@@ -82,7 +83,7 @@ def verify_published_release(
         raise VerifyError(f"release lookup failed with HTTP {status}")
     problems = release_metadata_problems(release, tag)
     names = release_asset_names(release)
-    problems.extend(check_asset_name_set(names))
+    problems.extend(check_asset_name_set(names, expected_asset_names(tag)))
     if problems:
         raise VerifyError("; ".join(problems))
 
@@ -94,10 +95,12 @@ def verify_published_release(
 
     urls = {asset["name"]: asset["url"] for asset in release.get("assets", [])}
     payloads = {name: transport.download(urls[name]) for name in names}
-    manifest = parse_checksum_manifest(payloads[MANIFEST_NAME].decode("ascii"))
+    manifest = parse_checksum_manifest(
+        payloads[MANIFEST_NAME].decode("ascii"), expected_archive_names(tag)
+    )
     problems = verify_asset_payloads(manifest, payloads)
-    for name in ARCHIVE_NAMES:
-        problems.extend(validate_archive(payloads[name]))
+    for name in sorted(expected_asset_names(tag) - {MANIFEST_NAME}):
+        problems.extend(validate_release_archive(name, payloads[name]))
     if problems:
         raise VerifyError("; ".join(problems))
     print(f"verified published release {tag!r} at {expected_sha} with {len(names)} assets")
