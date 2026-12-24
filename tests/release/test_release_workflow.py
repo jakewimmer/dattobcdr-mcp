@@ -162,7 +162,10 @@ class ReleaseSmokeAndPackagingTests(unittest.TestCase):
             "acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0",
             self.text,
         )
-        self.assertIn("app-id: ${{ vars.HOMEBREW_APP_ID }}", self.text)
+        # client-id is the modern identifier input; app-id is deprecated by
+        # the action itself.
+        self.assertIn("client-id: ${{ vars.HOMEBREW_APP_CLIENT_ID }}", self.text)
+        self.assertNotIn("app-id:", self.text)
         self.assertIn("private-key: ${{ secrets.HOMEBREW_APP_PRIVATE_KEY }}", self.text)
         self.assertIn("owner: jakewimmer", self.text)
         self.assertIn("repositories: homebrew-tools", self.text)
