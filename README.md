@@ -6,12 +6,53 @@ This server is an evidence-inspection tool. It returns the structured data that 
 
 ## Requirements and installation
 
-### Install (Homebrew)
+GitHub Releases from `v0.1.1` onward publish prebuilt archives for five platforms (four Unix `.tar.gz` archives and one Windows `x86_64` `.zip` archive) alongside `SHA256SUMS`. (`v0.1.0` shipped the four Unix archives and `SHA256SUMS`.) The `jakewimmer/tools` Homebrew tap installs only the four Unix platforms; Windows users download the ZIP archive directly from GitHub Releases.
+
+### Install on macOS and Linux (Homebrew)
 
 From `v0.1.0` onward, prebuilt binaries for macOS (`arm64` and `x86_64`) and Linux (`arm64` and `x86_64`) are distributed as a binary formula through the `jakewimmer/tools` Homebrew tap using this project's release archives:
 
 ```bash
 brew install jakewimmer/tools/dattobcdr-mcp
+```
+
+There is deliberately no Homebrew entry for Windows.
+
+### Install on Windows (GitHub Releases ZIP)
+
+From `v0.1.1` onward, a prebuilt Windows `x86_64` archive (`dattobcdr-mcp-x86_64-pc-windows-msvc.zip`) containing a single root executable (`dattobcdr-mcp.exe`) is published on each [GitHub Release](https://github.com/jakewimmer/dattobcdr-mcp/releases).
+
+1. Download `dattobcdr-mcp-x86_64-pc-windows-msvc.zip` and `SHA256SUMS` from the release page into the same directory.
+2. Verify the archive checksum against `SHA256SUMS` (see [Verify release checksums](#verify-release-checksums)).
+3. Extract the archive and confirm the binary runs:
+
+```powershell
+Expand-Archive -Path .\dattobcdr-mcp-x86_64-pc-windows-msvc.zip -DestinationPath .\dattobcdr-mcp
+.\dattobcdr-mcp\dattobcdr-mcp.exe --version
+```
+
+Windows binary caveats:
+
+- **Unsigned artifact:** `dattobcdr-mcp.exe` is unsigned (no code-signing service is configured). Windows SmartScreen or endpoint security policies may warn or require explicit approval before running it.
+- **Tested host and runtime:** The binary is built with the `x86_64-pc-windows-msvc` target on GitHub Actions `windows-2025` (a Windows Server runner) and verified on that host before and after publication. Client Windows editions (such as Windows 10 or Windows 11) are not tested in CI, and target hosts may need the Microsoft Visual C++ runtime installed.
+
+### Verify release checksums
+
+Every GitHub Release includes a `SHA256SUMS` manifest listing the SHA-256 digest of every published archive.
+
+On macOS or Linux (or in a shell with `sha256sum`), download the release assets and `SHA256SUMS` into one directory and run:
+
+```bash
+sha256sum -c SHA256SUMS
+```
+
+Pass `--ignore-missing` if you downloaded only the archive for your platform.
+
+In Windows PowerShell, compare the output of `Get-FileHash` against the matching line in `SHA256SUMS`:
+
+```powershell
+(Get-FileHash -Algorithm SHA256 .\dattobcdr-mcp-x86_64-pc-windows-msvc.zip).Hash.ToLowerInvariant()
+Select-String -Path .\SHA256SUMS -Pattern 'dattobcdr-mcp-x86_64-pc-windows-msvc\.zip'
 ```
 
 ### Build from source
@@ -24,7 +65,7 @@ cd dattobcdr-mcp
 cargo build --release --locked
 ```
 
-The release binary is written to `target/release/dattobcdr-mcp`.
+The release binary is written to `target/release/dattobcdr-mcp` (or `target\release\dattobcdr-mcp.exe` on Windows).
 
 ## Configuration
 
@@ -85,7 +126,7 @@ export DATTO_BCDR_API_PASSWORD="your-api-password"
 }
 ```
 
-Omit `args` if you don't want an appliance allowlist.
+On Windows, set `command` to the full path to `dattobcdr-mcp.exe`. Omit `args` if you don't want an appliance allowlist.
 
 ### Secret manager (1Password CLI)
 
@@ -202,7 +243,7 @@ These limits are compiled in rather than configurable so callers get predictable
 
 ## Development and testing
 
-Tests use synthetic fixtures and loopback-only HTTP servers, with no Datto credentials configured. CI fetches dependencies and actions over the network but never contacts Datto. The suite includes automated unit logic, Wiremock HTTP integration, in-process MCP integration, and stdio subprocess execution with environment isolation.
+Tests use synthetic fixtures and loopback-only HTTP servers, with no Datto credentials configured. CI fetches dependencies and actions over the network but never contacts Datto. The suite includes automated unit logic, Wiremock HTTP integration, in-process MCP integration, and stdio subprocess execution with environment isolation, running on both Linux and Windows (`windows-2025`).
 
 CI runs tests with `cargo-nextest` pinned at `0.9.154`. To match CI locally, install it with `cargo install cargo-nextest --locked --version 0.9.154` (or use the installer at `https://get.nexte.st`).
 
@@ -221,7 +262,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
 
 ## Releases
 
-Pushing a `vX.Y.Z` tag that matches the `Cargo.toml` package version triggers `.github/workflows/release.yml`. A gate checks that the tag binds to a commit reachable from `main` with a completed successful push-to-main CI run, then builds native binaries for four targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, and `x86_64-apple-darwin`), packages deterministic `.tar.gz` archives and `SHA256SUMS`, publishes and independently verifies the release bytes, and notifies the `jakewimmer/tools` Homebrew tap. A read-only `workflow_dispatch` build mode is available for pre-publication validation without writing a release.
+Pushing a `vX.Y.Z` tag that matches the `Cargo.toml` package version triggers `.github/workflows/release.yml`. A gate checks that the tag binds to a commit reachable from `main` with a completed successful push-to-main CI run, then builds native binaries for five targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, and `x86_64-pc-windows-msvc`), packages deterministic `.tar.gz` archives for Unix, a `.zip` archive for Windows, and `SHA256SUMS`, runs an extracted-binary Windows smoke check before and after publication, independently verifies all published release bytes, and notifies the `jakewimmer/tools` Homebrew tap (which updates the four-platform Unix formula). A read-only `workflow_dispatch` build mode is available for pre-publication validation without writing a release.
 
 Dependabot checks Cargo dependencies and GitHub Actions weekly (Monday `06:00 UTC`, 7-day cooldown on version updates; security updates are never delayed). Verified Dependabot minor and patch pull requests are auto-approved without merging, while major updates require manual review.
 
@@ -236,4 +277,5 @@ at your option.
 
 <!--
 Created with: [polytoken:copilot/gemini-4-neon-long(medium)@0kb1vz-widow]
+Last updated with: [polytoken:copilot/gemini-4-neon-long(medium)@0kb1vz-widow]
 -->
